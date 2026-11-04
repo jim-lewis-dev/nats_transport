@@ -22,7 +22,7 @@ Receiving a command does not execute it automatically.
 
 ## Install and try it
 
-Requires Python 3.10+, Git, and a running NATS server. The server runs independently
+Requires Python 3.8+, Git, and a running NATS server. The server runs independently
 and is not included in this Python project.
 
 ```bash
@@ -213,7 +213,7 @@ callback re-entry, error reporting, backlog overflow, connection and operation
 timeouts, shutdown, reconnect, authentication, and verified TLS. Tests requiring
 a server skip when none is installed; CI requires the server. The certificate
 test also needs `openssl`. The package supports `nats-py>=2.15,<3`; the supplied
-CI workflow tests 2.15 and 2.16 on Python 3.10, 3.12, and 3.14.
+CI workflow tests 2.15 and 2.16 on Python 3.8, 3.10, 3.12, and 3.14.
 
 The distribution name is `nats-transport-wrapper`; the Python import is
 `nats_transport`. Source and issue tracking are in

@@ -5,7 +5,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python: ["3.10", "3.12", "3.14"]
+        python: ["3.8", "3.10", "3.12", "3.14"]
         nats: ["2.15.0", "2.16.0"]
     steps:
       - uses: actions/checkout@v4

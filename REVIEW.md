@@ -59,7 +59,7 @@ that keyword. Custom transports used with Messenger must honor this contract.
 The repository's tests use isolated NATS servers and cover byte delivery,
 ordering, subscription readiness, callback reentry, error reporting, backlog
 overflow, deadlines, shutdown, reconnect, authentication, and certificate-verified
-TLS. The CI workflow defines Python 3.10, 3.12, and 3.14 with nats-py 2.15 and 2.16;
+TLS. The CI workflow defines Python 3.8, 3.10, 3.12, and 3.14 with nats-py 2.15 and 2.16;
 consult [Actions](https://github.com/jim-lewis-dev/nats_transport/actions) for
 actual run results.
 

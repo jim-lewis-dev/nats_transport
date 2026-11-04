@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=77"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
 
 [project]
 name = "nats-transport-wrapper"
@@ -10,8 +10,8 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{name = "Jim Lewis"}]
-requires-python = ">=3.10"
+requires-python = ">=3.8"
 dependencies = ["nats-py>=2.15,<3"]
 
-[tool.setuptools]
-py-modules = ["nats_transport"]
+[tool.hatch.build.targets.wheel]
+only-include = ["nats_transport.py"]
