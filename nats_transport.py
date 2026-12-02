@@ -8,6 +8,8 @@ import inspect
 import logging
 import math
 import queue
+import socket
+import ssl
 import threading
 import time
 from urllib.parse import urlsplit, urlunsplit
@@ -17,6 +19,11 @@ __version__ = "0.1.0"
 
 class NatsTransportError(Exception):
     """A connection, transport operation, or callback failed."""
+
+    def __init__(self, message="", *, operation=None, stage=None):
+        super().__init__(message)
+        self.operation = operation
+        self.stage = stage
 
 
 class NatsTransportTimeout(NatsTransportError):
@@ -166,6 +173,12 @@ class NatsTransport:
         self._state_lock = threading.Lock()
         self._workers = []
         self._last_connect_error = None
+        self._connect_stage = "name lookup or TCP connection"
+        self._connected_once = False
+        self._connection_error_logged = False
+        self._last_connection_log = 0.0
+        self._last_connection_message = None
+        self._suppressed_connection_logs = 0
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._run_loop, name="nats-transport", daemon=True)
         self._thread.start()
@@ -180,6 +193,21 @@ class NatsTransport:
             except Exception:
                 pass
             raise
+
+    @property
+    def is_connected(self):
+        """Whether a live NATS session is currently established."""
+        return not self._closed and self._nc is not None and self._nc.is_connected
+
+    @property
+    def is_reconnecting(self):
+        """Whether the NATS client is trying to restore an established session."""
+        return not self._closed and self._nc is not None and self._nc.is_reconnecting
+
+    @property
+    def is_closed(self):
+        """Whether this transport or its NATS client has closed."""
+        return self._closed or self._nc is not None and self._nc.is_closed
 
     def subscribe(self, topic, callback):
         """Register a synchronous callback receiving bytes; wait for readiness."""
@@ -241,22 +269,38 @@ class NatsTransport:
         return worker
 
     async def _connect(self):
-        # This TCP check includes DNS in the same overall connection allowance.
+        # Preserve a fast failure for an unreachable endpoint. Both this probe
+        # and nats-py's connection share the single constructor deadline.
+        # open_connection combines name lookup and TCP; do not pretend a timeout
+        # identifies which of those failed, or resolve/substitute another host.
         try:
             _, writer = await asyncio.open_connection(self._host, self._port)
             writer.close()
             await writer.wait_closed()
         except OSError as exc:
             raise self._error("connect", exc) from None
+        self._connect_stage = "NATS connection setup after the TCP check"
         self._nc = self._nats.NATS()
         options = dict(self._options)
         options.setdefault("drain_timeout", self.close_timeout)
+        reconnected_cb = options.pop("reconnected_cb", None)
+        if reconnected_cb is not None and not inspect.iscoroutinefunction(reconnected_cb):
+            raise NatsTransportError("reconnected_cb must be an async function")
+
+        async def reconnected():
+            self._connection_restored()
+            if reconnected_cb is not None:
+                await reconnected_cb()
+
         await self._nc.connect(
             self.server,
             connect_timeout=self.connect_timeout,
             error_cb=self._report_error,
+            reconnected_cb=reconnected,
             **options,
         )
+        self._connected_once = True
+        self._connection_restored()
 
     async def _subscribe(self, topic, worker):
         async def receive(message):
@@ -290,10 +334,14 @@ class NatsTransport:
             return future.result(timeout=timeout)
         except FutureTimeout:
             future.cancel()
-            detail = f"{operation} exceeded {timeout:g}s for {self._address}"
-            if operation == "connect" and self._last_connect_error is not None:
-                detail += f"; last error: {self._last_connect_error}"
-            raise NatsTransportTimeout(detail) from None
+            if operation == "connect":
+                detail = (f"Broker connection timed out after {timeout:g}s: {self._address}. "
+                          f"Stage: {self._connect_stage}.")
+                if self._last_connect_error is not None:
+                    detail += f" Last error: {self._last_connect_error}"
+                raise NatsTransportTimeout(detail, operation=operation, stage=self._connect_stage) from None
+            raise NatsTransportTimeout(f"{operation} exceeded {timeout:g}s for {self._address}",
+                                       operation=operation) from None
         except NatsTransportError:
             raise
         except Exception as exc:
@@ -306,12 +354,59 @@ class NatsTransport:
         detail = " ".join(str(error).split())
         detail = f"{type(error).__name__}: {detail}" if detail else type(error).__name__
         detail = detail.replace(self.server, self._address)
-        return NatsTransportError(f"NATS {operation} failed for {self._address}: {detail}")
+        if operation in {"connect", "connection"}:
+            if isinstance(error, socket.gaierror):
+                stage = "name lookup"
+            elif isinstance(error, ssl.SSLError):
+                stage = "TLS setup"
+            elif isinstance(error, (ConnectionRefusedError, ConnectionResetError,
+                                    ConnectionAbortedError, BrokenPipeError)):
+                stage = "TCP connection"
+            else:
+                stage = self._connect_stage if not self._connected_once else "NATS connection"
+            return NatsTransportError(f"Broker {stage} failed for {self._address}: {detail}",
+                                      operation=operation, stage=stage)
+        return NatsTransportError(f"NATS {operation} failed for {self._address}: {detail}",
+                                  operation=operation)
+
+    def _connection_restored(self):
+        if self._connection_error_logged:
+            self._logger.info("Broker connection restored: %s", self._address)
+        self._connection_error_logged = False
+        self._last_connection_log = 0.0
+        self._last_connection_message = None
+        self._suppressed_connection_logs = 0
 
     async def _report_error(self, error):
-        error = error if isinstance(error, NatsTransportError) else self._error("connection", error)
-        self._last_connect_error = error
-        self._logger.error("%s", error)
+        # Rate-limit repeated connection failures, not callback/slow-consumer
+        # errors. Application hooks still receive every underlying event.
+        connection_failure = isinstance(error, (
+            OSError,
+            TimeoutError,
+            self._nats.errors.UnexpectedEOF,
+            self._nats.errors.StaleConnectionError,
+            self._nats.errors.NoServersError,
+            self._nats.errors.ConnectionClosedError
+        )) or (not isinstance(error, NatsTransportError)
+               and (self._nc is None or not self._nc.is_connected))
+        error = error if isinstance(error, NatsTransportError) else self._error(
+            "connection" if connection_failure else "transport", error)
+        if connection_failure:
+            self._last_connect_error = error
+            now = time.monotonic()
+            if (not self._connection_error_logged or str(error) != self._last_connection_message
+                    or now - self._last_connection_log >= 30):
+                suffix = (f" ({self._suppressed_connection_logs} repeated connection errors suppressed)"
+                          if self._suppressed_connection_logs else "")
+                self._logger.error("%s%s", error, suffix)
+                self._connection_error_logged = True
+                self._last_connection_log = now
+                self._last_connection_message = str(error)
+                self._suppressed_connection_logs = 0
+            else:
+                self._suppressed_connection_logs += 1
+        else:
+            self._logger.error("%s", error)
         if self._error_worker is not None:
             try:
                 self._error_worker.put(error)

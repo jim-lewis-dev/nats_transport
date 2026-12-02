@@ -85,6 +85,12 @@ finally:
 | `publish(topic, data, *, timeout=None)` | Queue a `bytes` message with an optional shorter local allowance |
 | `flush(timeout=None)` | Confirm a server round trip covering earlier protocol traffic |
 | `close()` | Drain and stop within the configured shutdown allowance; repeated calls are harmless |
+| `is_connected` | True while a NATS session is currently established |
+| `is_reconnecting` | True while the client is trying to restore an established session |
+| `is_closed` | True after the transport or its client has closed |
+
+The connection properties are read-only snapshots. A running process is not
+proof of a live broker connection, and a connection can change after a snapshot.
 
 `timeout` on `publish` is keyword-only. NATS wildcard subjects work for
 subscriptions. The wrapper does not offer unsubscribe, queue groups, multiple
@@ -119,6 +125,21 @@ configured default. Expiry raises `NatsTransportTimeout`, a subclass of
 traffic already sent; this wrapper does not automatically retry timed-out calls.
 Initial connection failure can add a brief cleanup interval.
 
+Connection errors identify the broker and the observed stage. An explicit
+name-lookup failure differs from a refused TCP connection or a TLS error.
+A timeout during the initial TCP check is labeled **name lookup or TCP
+connection**, because that check performs both. Later timeouts are labeled
+**NATS connection setup after the TCP check**; the NATS client still performs
+its own connection and handshake. The same overall deadline covers both.
+Errors also expose optional `operation` and `stage` attributes for callers;
+ordinary `NatsTransportError("message")` construction remains valid.
+
+A hostname and its numeric IP address can take different resolver paths.
+The transport does not substitute a cached address or contact an external
+resolver. Local NATS communication requires a working LAN and broker, not an
+internet connection. Configuring a reachable numeric address avoids hostname
+lookup; keep that address stable in your network configuration.
+
 [Agent Messenger](https://github.com/jim-lewis-dev/agent_messenger)'s request
 timeout is a separate allowance for publication and waiting for the answer.
 Messenger passes the remaining allowance into publication. Its envelope carries a
@@ -142,6 +163,10 @@ hook running on its own thread. The hook can call transport operations. A
 failing hook is logged; it is not recursively called. API failures raise
 `NatsTransportError`. Credentials in the configured server URL are removed from
 wrapper error messages; application exception text is otherwise preserved.
+Repeated identical connection errors are logged at most once per 30 seconds,
+with a suppressed count. A changed error is logged immediately, and recovery
+is logged at INFO level. The optional error hook still receives every error;
+supplied `reconnected_cb` callbacks still run after recovery.
 
 Inbound backlog limits default to 1,024 messages and 8 MiB per subscription;
 set `pending_msgs_limit` / `pending_bytes_limit` to change them. A slow consumer
