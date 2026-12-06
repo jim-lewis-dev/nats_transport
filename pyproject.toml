@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "nats-transport-wrapper"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Small synchronous Core NATS byte transport with bounded waits and ordered callbacks"
 readme = "README.md"
 license = "MIT"
@@ -13,5 +13,8 @@ authors = [{name = "Jim Lewis"}]
 requires-python = ">=3.8"
 dependencies = ["nats-py>=2.15,<3"]
 
+[tool.hatch.version]
+path = "nats_transport.py"
+
 [tool.hatch.build.targets.wheel]
-only-include = ["nats_transport.py"]
+only-include = ["nats_transport.py", "nats_file_transfer.py"]

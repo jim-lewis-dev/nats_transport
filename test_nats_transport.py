@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -104,6 +105,16 @@ class TransportTests(unittest.TestCase):
         sender.publish("test.ready", b"first")
         sender.flush()
         self.assertEqual(inbox.get(timeout=2), b"first")
+
+    def test_public_connection_state_tracks_close(self):
+        transport = self.transport()
+        self.assertTrue(transport.is_connected)
+        self.assertFalse(transport.is_reconnecting)
+        self.assertFalse(transport.is_closed)
+        transport.close()
+        self.assertFalse(transport.is_connected)
+        self.assertFalse(transport.is_reconnecting)
+        self.assertTrue(transport.is_closed)
 
     def test_callback_can_publish_and_flush_on_its_own_transport(self):
         receiver, sender = self.transport(), self.transport()
@@ -329,6 +340,34 @@ class TransportTests(unittest.TestCase):
 
 
 class ConnectionTests(unittest.TestCase):
+    def test_lookup_failure_names_the_broker_and_stage(self):
+        async def failed_lookup(*_args, **_kwargs):
+            raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+
+        with patch("nats_transport.asyncio.open_connection", failed_lookup):
+            with self.assertRaises(NatsTransportError) as caught:
+                NatsTransport("nats://alice:private_password@missing.local:4222")
+        error = caught.exception
+        self.assertEqual(error.operation, "connect")
+        self.assertEqual(error.stage, "name lookup")
+        self.assertIn("Broker name lookup failed", str(error))
+        self.assertIn("missing.local:4222", str(error))
+        self.assertNotIn("private_password", str(error))
+
+    def test_preflight_timeout_does_not_claim_a_dns_diagnosis(self):
+        async def stalled_connection(*_args, **_kwargs):
+            await asyncio.Event().wait()
+
+        with patch("nats_transport.asyncio.open_connection", stalled_connection):
+            with self.assertRaises(NatsTransportTimeout) as caught:
+                NatsTransport("nats://broker.local:4222", connect_timeout=0.05,
+                              close_timeout=0.2)
+        error = caught.exception
+        self.assertEqual(error.operation, "connect")
+        self.assertEqual(error.stage, "name lookup or TCP connection")
+        self.assertIn("Broker connection timed out after 0.05s", str(error))
+        self.assertIn("Stage: name lookup or TCP connection", str(error))
+
     def test_refused_ip_and_hostname_clean_up_and_redact_credentials(self):
         for host in ("127.0.0.1", "localhost", socket.gethostname()):
             started = time.monotonic()
@@ -345,9 +384,10 @@ class ConnectionTests(unittest.TestCase):
             listener.listen(8)
             port = listener.getsockname()[1]
             started = time.monotonic()
-            with self.assertRaises(NatsTransportTimeout):
+            with self.assertRaises(NatsTransportTimeout) as caught:
                 NatsTransport(f"nats://127.0.0.1:{port}",
                               connect_timeout=0.15, close_timeout=0.3)
+            self.assertEqual(caught.exception.stage, "NATS connection setup after the TCP check")
             self.assertLess(time.monotonic() - started, 0.7)
         self.assertFalse(any(t.name == "nats-transport" for t in threading.enumerate()))
 
@@ -359,17 +399,32 @@ class ConnectionTests(unittest.TestCase):
     def test_reconnect_restores_subscription_and_close_during_reconnect(self):
         with NatsServer() as server:
             errors, inbox = queue.Queue(), queue.Queue()
-            receiver = NatsTransport(server.url, reconnect_time_wait=0.03, on_error=errors.put)
+            callback_ran = threading.Event()
+
+            async def reconnected():
+                callback_ran.set()
+
+            receiver = NatsTransport(server.url, reconnect_time_wait=0.03, on_error=errors.put,
+                                     reconnected_cb=reconnected)
             self.addCleanup(receiver.close)
             receiver.subscribe("test.reconnect", inbox.put)
-            with self.assertLogs("nats_transport", level="ERROR"):
+            with self.assertLogs("nats_transport", level="INFO") as logs:
                 server.stop()
                 errors.get(timeout=2)
+                deadline = time.monotonic() + 1
+                while not receiver.is_reconnecting and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(receiver.is_reconnecting)
+                self.assertFalse(receiver.is_connected)
+                self.assertFalse(receiver.is_closed)
                 server.start()
                 deadline = time.monotonic() + 3
                 while not receiver._nc.is_connected and time.monotonic() < deadline:
                     time.sleep(0.01)
                 receiver.flush(timeout=1)
+                self.assertTrue(callback_ran.wait(1))
+                self.assertTrue(receiver.is_connected)
+            self.assertTrue(any("Broker connection restored:" in message for message in logs.output))
             with contextlib.closing(NatsTransport(server.url)) as sender:
                 sender.publish("test.reconnect", b"after restart")
                 sender.flush()
@@ -379,6 +434,45 @@ class ConnectionTests(unittest.TestCase):
                 errors.get(timeout=2)
                 receiver.close()
             self.assertFalse(receiver._thread.is_alive())
+
+    def test_reconnect_log_suppression_preserves_every_error_hook(self):
+        with NatsServer() as server:
+            reported = queue.Queue()
+            receiver = NatsTransport(server.url, on_error=reported.put)
+            self.addCleanup(receiver.close)
+            real_client = receiver._nc
+            receiver._nc = SimpleNamespace(is_connected=False)
+            try:
+                with self.assertLogs("nats_transport", level="ERROR") as logs:
+                    for _ in range(4):
+                        receiver._wait(receiver._report_error(ConnectionRefusedError("offline")),
+                                       1, "test")
+                    receiver._last_connection_log -= 31
+                    receiver._wait(receiver._report_error(ConnectionRefusedError("offline")),
+                                   1, "test")
+                self.assertEqual(len(logs.output), 2)
+                self.assertIn("3 repeated connection errors suppressed", logs.output[1])
+                self.assertEqual(len([reported.get(timeout=1) for _ in range(5)]), 5)
+                with self.assertLogs("nats_transport", level="ERROR") as changed:
+                    receiver._wait(receiver._report_error(socket.gaierror("lookup failed now")),
+                                   1, "test")
+                self.assertIn("name lookup", changed.output[0])
+                reported.get(timeout=1)
+                with self.assertLogs("nats_transport", level="INFO") as restored:
+                    receiver._connection_restored()
+                self.assertIn("Broker connection restored", restored.output[0])
+                with self.assertLogs("nats_transport", level="ERROR") as next_outage:
+                    receiver._wait(receiver._report_error(ConnectionRefusedError("offline again")),
+                                   1, "test")
+                self.assertEqual(len(next_outage.output), 1)
+            finally:
+                receiver._nc = real_client
+                receiver.close()
+
+    def test_invalid_reconnect_hook_is_rejected_during_connection(self):
+        with NatsServer() as server:
+            with self.assertRaisesRegex(NatsTransportError, "reconnected_cb must be an async function"):
+                NatsTransport(server.url, reconnected_cb=lambda: None)
 
     def test_credentials_and_authentication_failure(self):
         with NatsServer("--user", "alice", "--pass", "correct_password") as server:

@@ -15,14 +15,15 @@ See the [README](README.md) for installation, examples, and the API.
 | nats-py and the NATS server | NATS protocol, connections, reconnection, and live subject routing |
 
 The transport has no dependency on an agent application and does not execute
-received commands. It does not define a second request/reply envelope, provide
-JetStream, or store messages for offline recipients.
+received commands. The byte transport does not change the existing request/reply envelope or provide
+JetStream. The optional file module uses a dedicated binary range protocol and
+keeps partial files at the receiver, never durable messages at the broker.
 
 ## Implemented behavior
 
 | Concern | Contract |
 | --- | --- |
-| Public calls | Synchronous construction, `subscribe(topic, callback)`, `publish(topic, data)`, `flush()`, and `close()` |
+| Public calls | Synchronous construction, `subscribe(topic, callback)`, `publish(topic, data)`, `unsubscribe(topic)`, `flush()`, and `close()` |
 | Payload | Bytes; applications choose their own encoding |
 | Errors | Standalone `NatsTransportError` and `NatsTransportTimeout` exceptions |
 | Callback execution | Separate worker per subscription, preserving that subscription's arrival order |
@@ -59,7 +60,7 @@ that keyword. Custom transports used with Messenger must honor this contract.
 The repository's tests use isolated NATS servers and cover byte delivery,
 ordering, subscription readiness, callback reentry, error reporting, backlog
 overflow, deadlines, shutdown, reconnect, authentication, and certificate-verified
-TLS. The CI workflow defines Python 3.8, 3.10, 3.12, and 3.14 with nats-py 2.15 and 2.16;
+TLS. The CI workflow defines Python 3.8, 3.10, 3.12, and 3.14 with nats-py 2.15 and 2.17;
 consult [Actions](https://github.com/jim-lewis-dev/nats_transport/actions) for
 actual run results.
 
@@ -74,3 +75,11 @@ compatibility tests. This repository contains the transport, documentation,
 examples, packaging, and tests; application deployment belongs to each consumer.
 
 MIT licensed. Copyright (c) 2026 Jim Lewis.
+
+## File transfer boundary
+
+`NatsFileTransfer` offers individual regular files and receives them over the same
+transport. It owns immutable range retries, partial-file resume, block/final SHA-256
+verification and atomic destination publication. The application still owns discovery,
+authorization, transfer-offer exchange and job acknowledgment. Existing pub/sub and
+Agent Messenger consumers need no API changes.
