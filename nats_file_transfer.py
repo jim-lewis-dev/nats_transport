@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import queue
@@ -50,9 +51,14 @@ def _fingerprint(info):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def _sha(stream):
+def _sha(stream, check_cancelled=None):
     result = hashlib.sha256()
-    for block in iter(lambda: stream.read(1024 * 1024), b""):
+    while True:
+        if check_cancelled is not None:
+            check_cancelled()
+        block = stream.read(1024 * 1024)
+        if not block:
+            break
         result.update(block)
     return result.hexdigest()
 
@@ -175,15 +181,17 @@ class NatsFileTransfer:
                 del self._paths[entry[:2]]
 
     def _serve(self, data):
-        reply = request_id = None
+        if len(data) > HEADER_SPACE:
+            return
         try:
-            if len(data) > HEADER_SPACE:
-                raise NatsFileTransferError("File request is too large")
             request = json.loads(data)
             reply = _subject(request["reply"])
             request_id = request["request"]
-            if not isinstance(request_id, str) or re.fullmatch(r"[0-9a-f]{32}", request_id) is None:
-                raise NatsFileTransferError("Invalid request ID")
+        except (KeyError, TypeError, ValueError, RecursionError, NatsFileTransferError):
+            return
+        if not isinstance(request_id, str) or re.fullmatch(r"[0-9a-f]{32}", request_id) is None:
+            return
+        try:
             if request.get("protocol") != PROTOCOL or self._closed.is_set():
                 raise NatsFileTransferError("Incompatible or closed file service")
             with self._lock:
@@ -204,12 +212,15 @@ class NatsFileTransfer:
                     raise NatsFileTransferError("Offered source file changed during transfer")
             response = _frame({"request": request_id, "offset": offset,
                                "sha256": hashlib.sha256(block).hexdigest()}, block)
-        except Exception as error:
-            if reply is None or request_id is None:
-                return
-            response = _frame({"request": request_id, "error": str(error)[:1000]})
+        except NatsFileTransferError as error:
+            response = _frame({"request": request_id, "error": str(error)})
+        except (KeyError, TypeError):
+            response = _frame({"request": request_id, "error": "Invalid file request"})
+        except OSError as error:
+            # OSError text can include the sender's full local path.
+            response = _frame({"request": request_id, "error": f"Source read failed ({type(error).__name__})"})
         try:
-            self.transport.publish(reply, response)
+            self.transport.publish_live(reply, response)
         except NatsTransportError:
             # The receiver owns retry deadlines and reports connection state.
             # Lost replies are safe: every read names an immutable byte range.
@@ -251,25 +262,30 @@ class NatsFileTransfer:
                                       max(0, received - initial) / elapsed if elapsed else 0, detail))
         cancelled()
         report("checking")
+        cancelled()
         if destination.is_symlink():
             raise NatsFileTransferError("Refusing a symlink at the destination")
         if destination.exists():
             with destination.open("rb") as stream:
-                if os.fstat(stream.fileno()).st_size == size and _sha(stream) == offer["sha256"]:
+                if os.fstat(stream.fileno()).st_size == size and _sha(stream, cancelled) == offer["sha256"]:
+                    cancelled()
                     received = size
                     report("complete", "already verified locally")
                     return destination
             if not overwrite:
                 raise NatsFileTransferError("Destination exists with different contents; pass overwrite=True to replace it")
-        inbox = queue.Queue(maxsize=2)
-        pending = {"request": None}
+        pending = None
         reply = self.subject + ".reply." + uuid.uuid4().hex
         def response(data):
+            current = pending
+            if current is None:
+                return
+            request_id, inbox = current
             try:
                 header, block = _unframe(data)
-                if header.get("request") == pending["request"]:
+                if header.get("request") == request_id:
                     inbox.put_nowait((header, block))
-            except (NatsFileTransferError, ValueError, queue.Full):
+            except (NatsFileTransferError, ValueError, RecursionError, queue.Full):
                 return
         with self._lock:
             cancelled()
@@ -280,9 +296,12 @@ class NatsFileTransfer:
             descriptor_fd = os.open(partial, flags, 0o600)
             with os.fdopen(descriptor_fd, "r+b") as output:
                 _lock(output)
-                if not stat.S_ISREG(os.fstat(output.fileno()).st_mode):
+                info = os.fstat(output.fileno())
+                if not stat.S_ISREG(info.st_mode):
                     raise NatsFileTransferError("Partial destination must be a regular file")
-                received = os.fstat(output.fileno()).st_size
+                if info.st_nlink != 1:
+                    raise NatsFileTransferError("Refusing a partial file with other hard links")
+                received = info.st_size
                 if received > size:
                     output.truncate(0)
                     received = 0
@@ -291,37 +310,50 @@ class NatsFileTransfer:
                 output.seek(received)
                 report("requesting", "resuming partial copy" if received else "waiting for first data")
                 last_error = "no reply from file source"
-                request_offset = None
+                request_range = None
+                retry_delay = min(5, max(0.1, timeout / 3))
                 while received < size:
                     cancelled()
-                    if time.monotonic() - last_data >= timeout:
+                    remaining = last_data + timeout - time.monotonic()
+                    if remaining <= 0:
                         raise NatsTransportTimeout(f"File transfer stalled for {timeout:g}s at {received}/{size} bytes "
                                                    f"from {subject}: {last_error}. Partial file retained for retry")
-                    length = min(block_size, offer["block_size"], self._block_limit(), size - received)
-                    if request_offset != received:
-                        pending["request"] = uuid.uuid4().hex
-                        request_offset = received
-                        while not inbox.empty():
-                            try:
-                                inbox.get_nowait()
-                            except queue.Empty:
+                    if self.transport.is_closed:
+                        raise NatsFileTransferError("File transport closed. Partial file retained for retry")
+                    if not self.transport.is_connected:
+                        last_error = "broker disconnected; waiting for reconnection"
+                        report("waiting", last_error)
+                        while not self.transport.is_connected and not self.transport.is_closed:
+                            remaining = last_data + timeout - time.monotonic()
+                            if remaining <= 0:
                                 break
+                            self._closed.wait(min(0.1, remaining))
+                            cancelled()
+                        continue
+                    length = min(block_size, offer["block_size"], self._block_limit(), size - received)
+                    if request_range != (received, length):
+                        # One mailbox per immutable range. A late callback
+                        # cannot place a duplicate in the next range's queue.
+                        pending = (uuid.uuid4().hex, queue.Queue(maxsize=1))
+                        request_range = (received, length)
+                    request_id, inbox = pending
                     request = {"protocol": PROTOCOL, "id": offer["id"], "reply": reply,
-                               "request": pending["request"], "offset": received, "length": length}
+                               "request": request_id, "offset": received, "length": length}
                     try:
-                        allowance = min(2, max(0.01, timeout - (time.monotonic() - last_data)))
-                        self.transport.publish(subject, json.dumps(request).encode(), timeout=allowance)
+                        self.transport.publish_live(subject, json.dumps(request).encode(), timeout=min(2, remaining))
+                        last_error = "no reply from file source"
                     except NatsTransportError as error:
                         last_error = str(error)
-                    deadline = min(last_data + timeout, time.monotonic() + 5)
+                    deadline = min(last_data + timeout, time.monotonic() + retry_delay)
                     result = None
                     while time.monotonic() < deadline:
                         cancelled()
                         try:
-                            result = inbox.get(timeout=min(0.1, max(0.001, deadline - time.monotonic())))
+                            result = inbox.get(timeout=min(0.1, max(0, deadline - time.monotonic())))
                             break
                         except queue.Empty:
-                            continue
+                            if not self.transport.is_connected:
+                                break
                     if result is None:
                         if not self.transport.is_connected:
                             last_error = "broker disconnected; waiting for reconnection"
@@ -342,11 +374,12 @@ class NatsFileTransfer:
                 report("verifying")
                 output.flush()
                 output.seek(0)
-                if _sha(output) != offer["sha256"]:
+                if _sha(output, cancelled) != offer["sha256"]:
                     output.seek(0)
                     output.truncate(0)
                     raise NatsFileTransferError("Complete file SHA-256 verification failed; partial reset for a fresh retry")
                 os.fsync(output.fileno())
+                cancelled()
                 if overwrite:
                     os.replace(partial, destination)
                 else:
@@ -358,9 +391,13 @@ class NatsFileTransfer:
             report("complete")
             return destination
         finally:
-            pending["request"] = None
+            pending = None
             try:
                 self.transport.unsubscribe(reply)
+            except NatsTransportError as error:
+                # Preserve the copy outcome, including a successful atomic
+                # publication. Cleanup errors must not suggest copying again.
+                logging.getLogger(__name__).error("File reply cleanup failed: %s", error)
             finally:
                 with self._lock:
                     self._receivers.discard(reply)
@@ -374,5 +411,12 @@ class NatsFileTransfer:
             self._offers.clear()
             self._paths.clear()
             receivers = list(self._receivers)
+        first_error = None
         for subject in [self.subject, *receivers]:
-            self.transport.unsubscribe(subject)
+            try:
+                self.transport.unsubscribe(subject)
+            except NatsTransportError as error:
+                if first_error is None:
+                    first_error = error
+        if first_error is not None:
+            raise first_error

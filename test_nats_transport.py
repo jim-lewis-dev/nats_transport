@@ -4,11 +4,15 @@ Set NATS_SERVER_BIN to a server executable, or install nats-server on PATH.
 """
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import gc
+import logging
 import os
 from pathlib import Path
 import queue
 import shutil
+import signal
 import socket
 import ssl
 import subprocess
@@ -18,6 +22,8 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import warnings
+import weakref
 
 from nats_transport import NatsTransport, NatsTransportError, NatsTransportTimeout
 
@@ -196,6 +202,26 @@ class TransportTests(unittest.TestCase):
             with self.assertRaisesRegex(NatsTransportError, "synchronous"):
                 transport.subscribe("test.async", function)
 
+    def test_unprintable_callback_error_does_not_stop_delivery(self):
+        errors, inbox = queue.Queue(), queue.Queue()
+        transport = self.transport(on_error=errors.put)
+
+        class BadMessage(Exception):
+            def __str__(self):
+                raise ValueError("broken exception text")
+
+        def receive(data):
+            if data == b"fail":
+                raise BadMessage()
+            inbox.put(data)
+
+        transport.subscribe("test.bad_error", receive)
+        with self.assertLogs("nats_transport", level="ERROR"):
+            transport.publish("test.bad_error", b"fail")
+            self.assertIn("BadMessage", str(errors.get(timeout=2)))
+        transport.publish("test.bad_error", b"next")
+        self.assertEqual(inbox.get(timeout=2), b"next")
+
     def test_callback_returning_coroutine_is_reported(self):
         errors = queue.Queue()
         receiver, sender = self.transport(on_error=errors.put), self.transport()
@@ -267,6 +293,166 @@ class TransportTests(unittest.TestCase):
             with self.assertRaisesRegex(NatsTransportError, "closed"):
                 operation()
 
+    def test_failed_subscriptions_release_their_callbacks(self):
+        transport = self.transport()
+        for _ in range(10):
+            with self.assertRaises(NatsTransportError):
+                transport.subscribe("", lambda _: None)
+        for worker in list(transport._workers):
+            worker.thread.join(1)
+        self.assertEqual(transport._workers, [])
+
+    def test_unused_callback_results_and_closed_handlers_are_released(self):
+        transport = self.transport()
+        released = threading.Event()
+
+        class Handler:
+            def __call__(self, _data):
+                result = Handler()
+                weakref.finalize(result, released.set)
+                return result
+
+        callback = Handler()
+        reference = weakref.ref(callback)
+        transport.subscribe("test.handler", callback)
+        del callback
+        transport.publish("test.handler", b"data")
+        self.assertTrue(released.wait(1))
+        limit = transport.max_payload
+        transport.close()
+        gc.collect()
+        self.assertIsNone(reference())
+        self.assertEqual(transport.max_payload, limit)
+
+    def test_unsubscribe_attempts_every_matching_subscription(self):
+        transport = self.transport()
+        for _ in range(3):
+            transport.subscribe("test.cleanup", lambda _: None)
+        first = transport._workers[0].subscription
+        unsubscribe = first.unsubscribe
+
+        async def failed_cleanup():
+            await unsubscribe()
+            raise OSError("first unsubscribe failed")
+
+        with patch.object(first, "unsubscribe", failed_cleanup):
+            with self.assertRaisesRegex(NatsTransportError, "first unsubscribe failed"):
+                transport.unsubscribe("test.cleanup")
+        self.assertFalse(transport._nc._subs)
+
+    def test_timed_out_unsubscribe_still_finishes_local_removal(self):
+        transport = self.transport(operation_timeout=0.1)
+        for _ in range(2):
+            transport.subscribe("test.cleanup", lambda _: None)
+        first = transport._workers[0].subscription
+        unsubscribe = first.unsubscribe
+        release, removed = threading.Event(), threading.Event()
+
+        async def delayed_cleanup():
+            while not release.is_set():
+                await asyncio.sleep(0.005)
+            await unsubscribe()
+            removed.set()
+
+        with patch.object(first, "unsubscribe", delayed_cleanup):
+            try:
+                with self.assertRaises(NatsTransportTimeout):
+                    transport.unsubscribe("test.cleanup")
+            finally:
+                release.set()
+            self.assertTrue(removed.wait(1))
+        transport.flush()
+        self.assertFalse(transport._nc._subs)
+
+    def test_flush_does_not_starve_under_continuous_publication(self):
+        transport = self.transport()
+        active, done = threading.Event(), threading.Event()
+
+        async def traffic():
+            # Keep scheduling a new PUB as soon as the last batch was written.
+            while not done.is_set():
+                await transport._publish("test.traffic", b"data", time.monotonic() + 2, False)
+                active.set()
+                await asyncio.sleep(0)
+
+        task = asyncio.run_coroutine_threadsafe(traffic(), transport._loop)
+        try:
+            self.assertTrue(active.wait(1))
+            for _ in range(3):
+                transport.flush(timeout=0.5)
+        finally:
+            done.set()
+            task.result(2)
+
+    def test_unsubscribe_during_registration_removes_pending_subscription(self):
+        transport = self.transport()
+        entered, release = threading.Event(), threading.Event()
+        original = transport._nc.subscribe
+
+        async def registering(*args, **kwargs):
+            sub = await original(*args, **kwargs)
+            entered.set()
+            while not release.is_set():
+                await asyncio.sleep(0.005)
+            return sub
+
+        with patch.object(transport._nc, "subscribe", registering), ThreadPoolExecutor(1) as pool:
+            operation = pool.submit(transport.subscribe, "test.race", lambda _: None)
+            try:
+                self.assertTrue(entered.wait(2))
+                transport.unsubscribe("test.race")
+            finally:
+                release.set()
+            with self.assertRaises(NatsTransportError):
+                operation.result(2)
+        self.assertFalse(transport._nc._subs)
+
+    def test_unsubscribe_during_reconnect_does_not_resubscribe(self):
+        with NatsServer() as server:
+            disconnected, restored = threading.Event(), threading.Event()
+
+            async def lost():
+                disconnected.set()
+
+            async def ready():
+                restored.set()
+
+            with contextlib.closing(NatsTransport(
+                    server.url, disconnected_cb=lost, reconnected_cb=ready,
+                    reconnect_time_wait=0.05)) as client:
+                inbox = queue.Queue()
+                client.subscribe("test.keep", inbox.put)
+                client.subscribe("test.remove", inbox.put)
+                client.subscribe("test.remove", inbox.put)
+                with self.assertLogs("nats_transport", level="ERROR"):
+                    server.stop()
+                    self.assertTrue(disconnected.wait(2))
+                    client.unsubscribe("test.remove")
+                    client.unsubscribe("test.remove")
+                    server.start()
+                    self.assertTrue(restored.wait(3))
+                self.assertEqual(len(client._nc._subs), 1)
+                client.publish("test.remove", b"removed")
+                client.publish("test.keep", b"kept")
+                self.assertEqual(inbox.get(timeout=2), b"kept")
+
+    def test_self_unsubscribe_releases_worker(self):
+        transport = self.transport()
+        done = threading.Event()
+
+        def remove(_):
+            transport.unsubscribe("test.self")
+            done.set()
+
+        transport.subscribe("test.self", remove)
+        worker = transport._workers[0]
+        transport.publish("test.self", b"remove")
+        self.assertTrue(done.wait(2))
+        worker.thread.join(1)
+        self.assertFalse(worker.thread.is_alive())
+        self.assertNotIn(worker, transport._workers)
+        self.assertFalse(transport._nc._subs)
+
     def test_close_and_publish_race_is_bounded(self):
         transport = self.transport()
         started, finished = threading.Event(), threading.Event()
@@ -322,6 +508,7 @@ class TransportTests(unittest.TestCase):
         sender = self.transport()
         entered, release = threading.Event(), threading.Event()
         receiver.subscribe("test.blocked", lambda _data: (entered.set(), release.wait(5)))
+        worker = receiver._workers[0]
         sender.publish("test.blocked", b"block")
         sender.flush()
         self.assertTrue(entered.wait(2))
@@ -334,8 +521,8 @@ class TransportTests(unittest.TestCase):
             self.assertFalse(receiver._thread.is_alive())
         finally:
             release.set()
-            for worker in receiver._workers:
-                worker.thread.join(1)
+            worker.thread.join(1)
+            self.assertFalse(worker.thread.is_alive())
             receiver.close()
 
 
@@ -419,8 +606,9 @@ class ConnectionTests(unittest.TestCase):
                 self.assertFalse(receiver.is_closed)
                 server.start()
                 deadline = time.monotonic() + 3
-                while not receiver._nc.is_connected and time.monotonic() < deadline:
+                while not receiver.is_connected and time.monotonic() < deadline:
                     time.sleep(0.01)
+                self.assertTrue(receiver.is_connected)
                 receiver.flush(timeout=1)
                 self.assertTrue(callback_ran.wait(1))
                 self.assertTrue(receiver.is_connected)
@@ -486,6 +674,25 @@ class ConnectionTests(unittest.TestCase):
                                   reconnect_time_wait=0.02)
             self.assertNotIn("wrong_private_password", str(caught.exception))
 
+    def test_connect_deadline_during_error_logging_closes_the_failed_socket(self):
+        logged = threading.Event()
+
+        def stalled_log(*_args):
+            logged.set()
+            time.sleep(0.25)
+
+        with NatsServer("--user", "alice", "--pass", "correct_password") as server:
+            gc.collect()
+            with warnings.catch_warnings(record=True) as reports:
+                warnings.simplefilter("always", ResourceWarning)
+                with patch.object(logging.getLogger("nats_transport"), "error", stalled_log):
+                    with self.assertRaises(NatsTransportTimeout):
+                        NatsTransport(server.url, connect_timeout=0.15, close_timeout=0.75)
+                gc.collect()
+            self.assertTrue(logged.is_set())
+            self.assertEqual([str(report.message) for report in reports
+                              if issubclass(report.category, ResourceWarning)], [])
+
     @unittest.skipUnless(shutil.which("openssl"), "openssl is needed to generate the temporary test certificate")
     def test_tls_certificate_verification(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -504,13 +711,270 @@ class ConnectionTests(unittest.TestCase):
                 transport.flush()
                 transport.close()
 
+    def test_expired_publish_waiting_for_busy_loop_is_never_started(self):
+        with NatsServer() as server, contextlib.closing(NatsTransport(server.url)) as client:
+            inbox = queue.Queue()
+            entered, release = threading.Event(), threading.Event()
+            client.subscribe("test.deadline", inbox.put)
+
+            def busy():
+                entered.set()
+                release.wait(3)
+
+            client._loop.call_soon_threadsafe(busy)
+            try:
+                self.assertTrue(entered.wait(2))
+                with self.assertRaises(NatsTransportTimeout):
+                    client.publish("test.deadline", b"expired", timeout=0.05)
+            finally:
+                release.set()
+            client.publish("test.deadline", b"fresh")
+            client.flush()
+            self.assertEqual(inbox.get(timeout=2), b"fresh")
+
+    def test_reconnect_cannot_confirm_flush_or_new_subscription(self):
+        disconnected, restored = threading.Event(), threading.Event()
+
+        async def lost():
+            disconnected.set()
+
+        async def recovered():
+            restored.set()
+
+        with NatsServer() as server, contextlib.closing(NatsTransport(
+                server.url, disconnected_cb=lost, reconnected_cb=recovered,
+                reconnect_time_wait=0.05, operation_timeout=0.25)) as client:
+            inbox = queue.Queue()
+            client.subscribe("test.original", inbox.put)
+            with self.assertLogs("nats_transport", level="ERROR"):
+                server.stop()
+                self.assertTrue(disconnected.wait(2))
+                self.assertTrue(client.is_reconnecting)
+                for operation, action in [
+                    ("flush", client.flush),
+                    ("subscribe", lambda: client.subscribe("test.new", inbox.put)),
+                ]:
+                    with self.subTest(operation=operation):
+                        with self.assertRaises(NatsTransportError) as caught:
+                            action()
+                        self.assertEqual(caught.exception.operation, operation)
+                server.start()
+                self.assertTrue(restored.wait(3))
+            client.publish("test.new", b"unwanted")
+            client.publish("test.original", b"original")
+            client.flush()
+            self.assertEqual(inbox.get(timeout=2), b"original")
+
+    def test_live_publish_refuses_offline_work_without_changing_publish(self):
+        disconnected, restored = threading.Event(), threading.Event()
+
+        async def lost():
+            disconnected.set()
+
+        async def recovered():
+            restored.set()
+
+        with NatsServer() as server, contextlib.closing(NatsTransport(
+                server.url, disconnected_cb=lost, reconnected_cb=recovered,
+                reconnect_time_wait=0.05)) as client:
+            inbox = queue.Queue()
+            client.subscribe("test.publish", inbox.put)
+            with self.assertLogs("nats_transport", level="ERROR"):
+                server.stop()
+                self.assertTrue(disconnected.wait(2))
+                with patch.object(client, "_wait", side_effect=AssertionError("queued despite known outage")):
+                    with self.assertRaises(NatsTransportError) as caught:
+                        client.publish_live("test.publish", b"rejected")
+                self.assertEqual(caught.exception.operation, "publish")
+                client.publish("test.publish", b"buffered")
+                server.start()
+                self.assertTrue(restored.wait(3))
+            client.publish_live("test.publish", b"live")
+            client.flush()
+            self.assertEqual(inbox.get(timeout=2), b"buffered")
+            self.assertEqual(inbox.get(timeout=2), b"live")
+
+    def test_close_with_offline_data_reports_uncertainty_and_releases_callbacks(self):
+        disconnected = threading.Event()
+
+        async def lost():
+            disconnected.set()
+
+        with NatsServer() as server, contextlib.closing(NatsTransport(
+                server.url, disconnected_cb=lost, reconnect_time_wait=1)) as client:
+            callback = queue.Queue().put
+            reference = weakref.ref(callback)
+            client.subscribe("test.pending", callback)
+            del callback
+            with self.assertLogs("nats_transport", level="WARNING") as logs:
+                server.stop()
+                self.assertTrue(disconnected.wait(2))
+                client.publish("test.pending", b"offline")
+                # Platform socket behavior determines whether close raises.
+                try:
+                    client.close()
+                except NatsTransportError as error:
+                    self.assertEqual(error.operation, "close")
+                    self.assertIn("Delivery is uncertain", str(error))
+            self.assertTrue(any("pending protocol bytes" in line for line in logs.output))
+            self.assertFalse(client._thread.is_alive())
+            gc.collect()
+            self.assertIsNone(reference())
+
+    def test_live_publish_rechecks_connection_after_waiting_behind_another_write(self):
+        entered, disconnected = threading.Event(), threading.Event()
+
+        async def lost():
+            disconnected.set()
+
+        with NatsServer() as server, contextlib.closing(NatsTransport(
+                server.url, disconnected_cb=lost, reconnect_time_wait=0.05)) as client:
+            publish = client._publish
+
+            async def queued(*args):
+                entered.set()
+                await publish(*args)
+
+            with patch.object(client, "_publish", queued), ThreadPoolExecutor(1) as pool:
+                asyncio.run_coroutine_threadsafe(client._publish_lock.acquire(), client._loop).result(2)
+                with self.assertLogs("nats_transport", level="ERROR"):
+                    try:
+                        call = pool.submit(client.publish_live, "test.live", b"rejected")
+                        self.assertTrue(entered.wait(1))
+                        server.stop()
+                        self.assertTrue(disconnected.wait(2))
+                    finally:
+                        client._loop.call_soon_threadsafe(client._publish_lock.release)
+                    with self.assertRaisesRegex(NatsTransportError, "disconnected"):
+                        call.result(2)
+                    self.assertEqual(client._nc.pending_data_size, 0)
+
+    def test_connected_waits_for_replayed_subscriptions(self):
+        replaying, release, restored = threading.Event(), threading.Event(), threading.Event()
+
+        async def recovered():
+            restored.set()
+
+        with NatsServer() as server, contextlib.closing(NatsTransport(
+                server.url, reconnect_time_wait=0.05, reconnected_cb=recovered)) as client:
+            client.subscribe("test.replay", lambda _: None)
+            flush = client._nc.flush
+
+            async def delayed_flush(*args, **kwargs):
+                replaying.set()
+                while not release.is_set():
+                    await asyncio.sleep(0.005)
+                return await flush(*args, **kwargs)
+
+            with patch.object(client._nc, "flush", delayed_flush), self.assertLogs("nats_transport"):
+                server.stop()
+                server.start()
+                try:
+                    self.assertTrue(replaying.wait(3))
+                    self.assertTrue(client._nc.is_connected)
+                    self.assertFalse(client.is_connected)
+                    self.assertTrue(client.is_reconnecting)
+                finally:
+                    release.set()
+                self.assertTrue(restored.wait(3))
+                self.assertTrue(client.is_connected)
+
+    def test_subscription_is_written_before_readiness_ping(self):
+        with NatsServer() as server, contextlib.closing(NatsTransport(server.url)) as client:
+            stream = client._nc._transport
+            write, writelines = stream.write, stream.writelines
+            wire = []
+
+            def one(data):
+                wire.append(data)
+                return write(data)
+
+            def many(data):
+                wire.extend(data)
+                return writelines(data)
+
+            with patch.object(stream, "write", one), patch.object(stream, "writelines", many):
+                client.subscribe("test.ordered", lambda _: None)
+            self.assertTrue(wire[0].startswith(b"SUB test.ordered "), wire)
+            self.assertIn(b"PING\r\n", wire[1:])
+
+    def test_disconnected_hook_failure_does_not_end_recovery(self):
+        disconnected, restored = threading.Event(), threading.Event()
+        errors = queue.Queue()
+
+        async def lost():
+            if not disconnected.is_set():
+                disconnected.set()
+                raise ValueError("observer failed")
+
+        async def recovered():
+            restored.set()
+
+        with NatsServer() as server, contextlib.closing(NatsTransport(
+                server.url, disconnected_cb=lost, reconnected_cb=recovered,
+                reconnect_time_wait=0.05, on_error=errors.put)) as client:
+            with self.assertLogs("nats_transport", level="ERROR") as logs:
+                server.stop()
+                self.assertTrue(disconnected.wait(2))
+                server.start()
+                self.assertTrue(restored.wait(3))
+                client.flush()
+            self.assertTrue(any("observer failed" in line for line in logs.output))
+
+    @unittest.skipUnless(hasattr(signal, "SIGSTOP"), "requires process suspension")
+    def test_pong_after_flush_timeout_keeps_the_reader_working(self):
+        with NatsServer() as server, contextlib.closing(NatsTransport(
+                server.url, close_timeout=0.5)) as client, contextlib.closing(
+                NatsTransport(server.url)) as peer:
+            inbox = queue.Queue()
+            client.subscribe("test.pong", inbox.put)
+            peer.publish("test.pong", b"before")
+            self.assertEqual(inbox.get(timeout=2), b"before")
+            server.process.send_signal(signal.SIGSTOP)
+            try:
+                # Wait for the fixture to suspend before sending a PING.
+                os.waitpid(server.process.pid, os.WUNTRACED)
+                with self.assertRaises(NatsTransportTimeout):
+                    client.flush(timeout=0.08)
+            finally:
+                server.process.send_signal(signal.SIGCONT)
+            client.flush(timeout=1)
+            peer.publish("test.pong", b"after")
+            self.assertEqual(inbox.get(timeout=2), b"after")
+
+    @unittest.skipUnless(hasattr(signal, "SIGSTOP"), "requires process suspension")
+    def test_silent_disconnect_is_reported_before_recovery(self):
+        disconnected, restored = threading.Event(), threading.Event()
+        errors = queue.Queue()
+
+        async def lost():
+            disconnected.set()
+
+        async def recovered():
+            restored.set()
+
+        with NatsServer() as server, contextlib.closing(NatsTransport(
+                server.url, disconnected_cb=lost, reconnected_cb=recovered,
+                ping_interval=0.05, max_outstanding_pings=2,
+                reconnect_time_wait=0.05, on_error=errors.put)) as client:
+            with self.assertLogs("nats_transport", level="INFO") as logs:
+                server.process.send_signal(signal.SIGSTOP)
+                try:
+                    self.assertTrue(disconnected.wait(2))
+                finally:
+                    server.process.send_signal(signal.SIGCONT)
+                self.assertTrue(restored.wait(3))
+                client.flush()
+            self.assertEqual(errors.get(timeout=1).operation, "connection")
+            self.assertTrue(any("Broker connection restored" in line for line in logs.output))
+
 
 class ConfigurationTests(unittest.TestCase):
     def test_invalid_deadlines_limits_and_async_error_hook(self):
         for field in ("connect_timeout", "operation_timeout", "close_timeout"):
-            for value in (0, -1, float("inf"), float("nan"), True, "5"):
-                with self.subTest(field=field, value=value), self.assertRaises(NatsTransportError):
-                    NatsTransport(**{field: value})
+            for value in (0, -1, float("inf"), float("nan"), 10**400, threading.TIMEOUT_MAX * 2, True, "5"):
+                with self.subTest(field=field, value=value), self.assertRaisesRegex(NatsTransportError, field):
+                    NatsTransport("invalid", **{field: value})
         for field in ("pending_msgs_limit", "pending_bytes_limit"):
             for value in (0, -1, True, 1.5):
                 with self.subTest(field=field, value=value), self.assertRaises(NatsTransportError):

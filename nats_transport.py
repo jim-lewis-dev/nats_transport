@@ -6,7 +6,6 @@ import asyncio
 from concurrent.futures import TimeoutError as FutureTimeout
 import inspect
 import logging
-import math
 import queue
 import socket
 import ssl
@@ -14,7 +13,7 @@ import threading
 import time
 from urllib.parse import urlsplit, urlunsplit
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 
 class NatsTransportError(Exception):
@@ -31,12 +30,10 @@ class NatsTransportTimeout(NatsTransportError):
 
 
 def _seconds(value, name):
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise NatsTransportError(f"{name} must be a positive finite number")
-    value = float(value)
-    if not math.isfinite(value) or value <= 0:
-        raise NatsTransportError(f"{name} must be a positive finite number")
-    return value
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not 0 < value <= threading.TIMEOUT_MAX):
+        raise NatsTransportError(f"{name} must be a positive finite number up to {threading.TIMEOUT_MAX:g}s")
+    return float(value)
 
 
 def _synchronous(callback):
@@ -75,29 +72,43 @@ class _CallbackWorker:
             pass
 
     def _run(self):
+        try:
+            self._process_jobs()
+        finally:
+            # Failed subscriptions must not retain their callbacks forever.
+            # Once shutdown starts, close owns and joins the entire list.
+            with self.owner._state_lock:
+                if not self.owner._closed:
+                    self.owner._workers.remove(self)
+
+    def _process_jobs(self):
         while not self.stopped.is_set():
             job = self.jobs.get()
             if job is None or self.stopped.is_set():
                 return
-            data, future = job
-            error = None
+            self._invoke(*job)
+            # Leave no reference to the body while waiting for the next job.
+            del job
+
+    def _invoke(self, data, future):
+        error = None
+        try:
+            result = self.callback(data)
+            if inspect.isawaitable(result):
+                if inspect.iscoroutine(result):
+                    result.close()
+                raise NatsTransportError("callbacks must be synchronous")
+        except BaseException as exc:
+            error = self.owner._error("callback", exc)
+        if future is None:
+            if error is not None:
+                self.owner._logger.error("NATS error handler failed: %s", error)
+        else:
             try:
-                result = self.callback(data)
-                if inspect.isawaitable(result):
-                    if inspect.iscoroutine(result):
-                        result.close()
-                    raise NatsTransportError("callbacks must be synchronous")
-            except BaseException as exc:
-                error = self.owner._error("callback", exc)
-            if future is None:
-                if error is not None:
-                    self.owner._logger.error("NATS error handler failed: %s", error)
-            else:
-                try:
-                    self.owner._loop.call_soon_threadsafe(self._complete, future, error)
-                except RuntimeError:
-                    # A timed-out shutdown can outlive a running user callback.
-                    pass
+                self.owner._loop.call_soon_threadsafe(self._complete, future, error)
+            except RuntimeError:
+                # A timed-out shutdown can outlive a running user callback.
+                pass
 
     @staticmethod
     def _complete(future, error):
@@ -167,6 +178,7 @@ class NatsTransport:
         self._pending_bytes_limit = pending_bytes_limit
         self._logger = logging.getLogger(__name__)
         self._nc = None
+        self._connect_task = None
         self._closed = False
         self._finished = threading.Event()
         self._close_error = None
@@ -175,6 +187,7 @@ class NatsTransport:
         self._last_connect_error = None
         self._connect_stage = "name lookup or TCP connection"
         self._connected_once = False
+        self._disconnected_at = None
         self._connection_error_logged = False
         self._last_connection_log = 0.0
         self._last_connection_message = None
@@ -197,30 +210,34 @@ class NatsTransport:
     @property
     def is_connected(self):
         """Whether a live NATS session is currently established."""
-        return not self._closed and self._nc is not None and self._nc.is_connected
+        client = self._nc
+        return (not self._closed and client is not None and client.is_connected
+                and self._disconnected_at is None)
 
     @property
     def is_reconnecting(self):
         """Whether the NATS client is trying to restore an established session."""
-        return not self._closed and self._nc is not None and self._nc.is_reconnecting
+        client = self._nc
+        return (not self.is_closed and client is not None
+                and (client.is_reconnecting or self._disconnected_at is not None))
 
     @property
     def is_closed(self):
         """Whether this transport or its NATS client has closed."""
-        return self._closed or self._nc is not None and self._nc.is_closed
+        client = self._nc
+        return self._closed or client is not None and client.is_closed
 
     @property
     def max_payload(self):
         """Current broker message-size limit, in bytes, including any framing."""
-        return self._nc.max_payload
+        client = self._nc
+        return client.max_payload if client is not None else self._last_max_payload
 
     def subscribe(self, topic, callback):
         """Register a synchronous callback receiving bytes; wait for readiness."""
         if not _synchronous(callback):
             raise NatsTransportError("callback must be a synchronous callable")
-        worker = self._worker(callback)
-        worker.topic = topic
-        worker.subscription = None
+        worker = self._worker(callback, topic=topic)
         try:
             self._wait(self._subscribe(topic, worker), self.operation_timeout, "subscribe")
         except BaseException:
@@ -230,31 +247,41 @@ class NatsTransport:
     def unsubscribe(self, topic):
         """Stop this transport's subscriptions registered with this exact topic."""
         with self._state_lock:
-            workers = [worker for worker in self._workers if getattr(worker, "topic", None) == topic]
+            workers = [worker for worker in self._workers if not worker.errors and worker.topic == topic]
+        if not workers:
+            return
+        deadline = time.monotonic() + self.operation_timeout
         for worker in workers:
-            try:
-                if worker.subscription is not None and not self.is_closed:
-                    self._wait(worker.subscription.unsubscribe(), self.operation_timeout, "unsubscribe")
-            finally:
-                worker.stop()
+            worker.stop()
+        try:
+            if not self.is_closed:
+                self._wait(self._unsubscribe(workers), self.operation_timeout, "unsubscribe")
+        finally:
+            for worker in workers:
                 if threading.current_thread() is not worker.thread:
-                    worker.thread.join(self.operation_timeout)
-                if not worker.thread.is_alive():
-                    with self._state_lock:
-                        if worker in self._workers:
-                            self._workers.remove(worker)
+                    worker.thread.join(max(0.0, deadline - time.monotonic()))
 
     def publish(self, topic, data, *, timeout=None):
         """Queue bytes locally, with an optional shorter per-call deadline."""
+        self._queue(topic, data, timeout, live=False)
+
+    def publish_live(self, topic, data, *, timeout=None):
+        """Reject new work if the network loop already knows it is disconnected."""
+        self._queue(topic, data, timeout, live=True)
+
+    def _queue(self, topic, data, timeout, *, live):
         if not isinstance(data, bytes):
             raise NatsTransportError("data must be bytes")
         allowance = self._allowance(timeout)
-        self._wait(self._nc.publish(topic, data), allowance, "publish")
+        if live:
+            self._require_connected("publish")
+        deadline = time.monotonic() + allowance
+        self._wait(self._publish(topic, data, deadline, live), allowance, "publish")
 
     def flush(self, timeout=None):
         """Wait for a server round trip covering preceding protocol traffic."""
         allowance = self._allowance(timeout)
-        self._wait(self._nc.flush(timeout=allowance), allowance, "flush")
+        self._wait(self._round_trip(allowance, "flush"), allowance, "flush")
 
     def close(self):
         """Drain and stop within close_timeout; repeated calls are harmless.
@@ -277,22 +304,27 @@ class NatsTransport:
         elif not self._finished.wait(self.close_timeout):
             raise NatsTransportTimeout("NATS shutdown is still in progress")
         if self._close_error is not None:
-            raise self._close_error
+            # Each waiting caller gets its own traceback.
+            error_type, detail = self._close_error
+            raise error_type(detail, operation="close")
 
     def _allowance(self, timeout):
         return self.operation_timeout if timeout is None else min(
             self.operation_timeout, _seconds(timeout, "timeout")
         )
 
-    def _worker(self, callback, *, errors=False):
+    def _worker(self, callback, *, errors=False, topic=None):
         with self._state_lock:
             if self._closed:
                 raise NatsTransportError("NATS transport is closed")
             worker = _CallbackWorker(self, callback, errors=errors)
+            worker.topic = topic
+            worker.subscription = None
             self._workers.append(worker)
         return worker
 
     async def _connect(self):
+        self._connect_task = asyncio.current_task()
         # Preserve a fast failure for an unreachable endpoint. Both this probe
         # and nats-py's connection share the single constructor deadline.
         # open_connection combines name lookup and TCP; do not pretend a timeout
@@ -305,46 +337,119 @@ class NatsTransport:
             raise self._error("connect", exc) from None
         self._connect_stage = "NATS connection setup after the TCP check"
         self._nc = self._nats.NATS()
+        self._publish_lock = asyncio.Lock()
         options = dict(self._options)
         options.setdefault("drain_timeout", self.close_timeout)
-        reconnected_cb = options.pop("reconnected_cb", None)
-        if reconnected_cb is not None and not inspect.iscoroutinefunction(reconnected_cb):
-            raise NatsTransportError("reconnected_cb must be an async function")
+        hooks = {name: options.pop(name, None) for name in ("disconnected_cb", "reconnected_cb")}
+        for name, hook in hooks.items():
+            if hook is not None and not inspect.iscoroutinefunction(hook):
+                raise NatsTransportError(f"{name} must be an async function")
+
+        async def notify(name):
+            # nats-py awaits these callbacks inside its reconnect task. An
+            # observer failure must not stop or restart connection recovery.
+            if hooks[name] is not None:
+                try:
+                    await hooks[name]()
+                except Exception as exc:
+                    await self._report_error(self._error(name, exc))
+
+        async def disconnected():
+            # Lost PONGs can trigger reconnect without an error callback.
+            if self._connected_once and not self._closed:
+                if self._disconnected_at is None:
+                    self._disconnected_at = time.monotonic()
+                if not self._connection_error_logged:
+                    await self._report_error(ConnectionError("broker session lost"))
+            await notify("disconnected_cb")
 
         async def reconnected():
             self._connection_restored()
-            if reconnected_cb is not None:
-                await reconnected_cb()
+            await notify("reconnected_cb")
 
         await self._nc.connect(
             self.server,
             connect_timeout=self.connect_timeout,
             error_cb=self._report_error,
+            disconnected_cb=disconnected,
             reconnected_cb=reconnected,
             **options,
         )
         self._connected_once = True
+        self._connect_task = None
         self._connection_restored()
+
+    def _require_connected(self, operation):
+        if not self.is_connected:
+            raise NatsTransportError(f"Cannot {operation}: broker disconnected at {self._address}",
+                                     operation=operation, stage="NATS connection")
+
+    async def _publish(self, topic, data, deadline, live):
+        # A delayed loop may start this coroutine before processing the
+        # thread-safe cancellation sent by a caller that already timed out.
+        async with self._publish_lock:
+            if time.monotonic() >= deadline:
+                raise FutureTimeout
+            if live:
+                self._require_connected("publish")
+            await self._nc.publish(topic, data)
+
+    async def _round_trip(self, allowance, operation):
+        # The client writes PING directly, but queues SUB and PUB for its
+        # flusher. Give earlier writes a chance to finish without newer
+        # publishers refilling every batch. Never hold the lock for a PONG.
+        async with self._publish_lock:
+            self._require_connected(operation)
+            delay = 0
+            while self._nc.pending_data_size:
+                await asyncio.sleep(delay)
+                delay = 0.001
+                self._require_connected(operation)
+        # Client.flush() can fall back to a local write without a reader.
+        await self._nc.rtt(timeout=allowance)
+        self._require_connected(operation)
 
     async def _subscribe(self, topic, worker):
         async def receive(message):
+            if worker.stopped.is_set():
+                return
             future = self._loop.create_future()
             worker.put(message.data, future)
             await future
 
-        subscription = None
         try:
-            subscription = await self._nc.subscribe(
+            self._require_connected("subscribe")
+            if worker.stopped.is_set():
+                raise NatsTransportError("Subscription removed during registration", operation="subscribe")
+            worker.subscription = await self._nc.subscribe(
                 topic, cb=receive,
                 pending_msgs_limit=self._pending_msgs_limit,
                 pending_bytes_limit=self._pending_bytes_limit,
             )
-            worker.subscription = subscription
-            await self._nc.flush(timeout=self.operation_timeout)
+            if not worker.stopped.is_set():
+                await self._round_trip(self.operation_timeout, "subscribe")
+            if worker.stopped.is_set():
+                raise NatsTransportError("Subscription removed during registration", operation="subscribe")
         except BaseException:
-            if subscription is not None and not self._nc.is_closed:
-                await subscription.unsubscribe()
+            try:
+                await self._unsubscribe([worker])
+            except Exception as exc:
+                await self._report_error(self._error("unsubscribe", exc))
             raise
+
+    async def _unsubscribe(self, workers):
+        # Claim each subscription on its own loop so concurrent file cleanup
+        # and cancellation cannot send two removals for the same handle.
+        removals = []
+        for worker in workers:
+            subscription, worker.subscription = worker.subscription, None
+            if subscription is not None and not self._nc.is_closed:
+                removals.append(subscription.unsubscribe())
+        # A failed UNSUB must not leave other callbacks registered for replay.
+        results = await asyncio.gather(*removals, return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
     def _wait(self, coroutine, timeout, operation, *, closing=False):
         with self._state_lock:
@@ -357,8 +462,12 @@ class NatsTransport:
             future = asyncio.run_coroutine_threadsafe(coroutine, self._loop)
         try:
             return future.result(timeout=timeout)
-        except FutureTimeout:
-            future.cancel()
+        except (FutureTimeout, asyncio.TimeoutError):
+            # Constructor failure always runs close(), which cancels the
+            # handshake on its own loop. Stopped workers have no caller
+            # left to retry removal, so unsubscribe also owns its cleanup.
+            if operation not in {"connect", "unsubscribe"}:
+                future.cancel()
             if operation == "connect":
                 detail = (f"Broker connection timed out after {timeout:g}s: {self._address}. "
                           f"Stage: {self._connect_stage}.")
@@ -376,7 +485,10 @@ class NatsTransport:
             raise
 
     def _error(self, operation, error):
-        detail = " ".join(str(error).split())
+        try:
+            detail = " ".join(str(error).split())
+        except Exception:
+            detail = "could not format exception"
         detail = f"{type(error).__name__}: {detail}" if detail else type(error).__name__
         detail = detail.replace(self.server, self._address)
         if operation in {"connect", "connection"}:
@@ -395,8 +507,12 @@ class NatsTransport:
                                   operation=operation)
 
     def _connection_restored(self):
+        started, self._disconnected_at = self._disconnected_at, None
         if self._connection_error_logged:
-            self._logger.info("Broker connection restored: %s", self._address)
+            suffix = f" after {time.monotonic() - started:.3f}s" if started is not None else ""
+            if self._suppressed_connection_logs:
+                suffix += f" ({self._suppressed_connection_logs} repeated connection errors suppressed)"
+            self._logger.info("Broker connection restored: %s%s", self._address, suffix)
         self._connection_error_logged = False
         self._last_connection_log = 0.0
         self._last_connection_message = None
@@ -432,17 +548,40 @@ class NatsTransport:
                 self._suppressed_connection_logs += 1
         else:
             self._logger.error("%s", error)
-        if self._error_worker is not None:
+        worker = self._error_worker
+        if worker is not None:
             try:
-                self._error_worker.put(error)
+                worker.put(error)
             except (queue.Full, NatsTransportError):
                 self._logger.error("NATS error handler backlog is full or closed")
 
     async def _drain(self, allowance):
+        task, self._connect_task = self._connect_task, None
+        if task is not None and not task.done():
+            # During a failed handshake nats-py marks the client closed,
+            # then yields before closing its socket. Let that close run
+            # before cancelling the remaining connection attempts.
+            if self._nc is not None and self._nc.is_closed:
+                await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         if self._nc is None or self._nc.is_closed:
             return
         if not self._nc.is_connected:
-            await self._nc.close()
+            pending = self._nc.pending_data_size
+            try:
+                await self._nc.close()
+            except Exception as exc:
+                if not pending:
+                    raise
+                raise NatsTransportError(
+                    f"NATS close failed while disconnected from {self._address} with "
+                    f"{pending} pending protocol bytes. Delivery is uncertain ({type(exc).__name__})",
+                    operation="close",
+                ) from None
+            if pending:
+                self._logger.warning("Closed while disconnected from %s with %d pending protocol bytes. "
+                                     "Delivery is uncertain", self._address, pending)
             return
         try:
             await asyncio.wait_for(self._nc.drain(), allowance)
@@ -458,7 +597,9 @@ class NatsTransport:
             self._wait(self._drain(self.close_timeout - 2 * reserve),
                        self.close_timeout - reserve, "close", closing=True)
         except Exception as exc:
-            self._close_error = exc
+            # A client traceback can retain the connection and subscriptions.
+            kind = NatsTransportTimeout if isinstance(exc, NatsTransportTimeout) else NatsTransportError
+            self._close_error = (kind, str(exc))
         finally:
             for worker in self._workers:
                 worker.stop()
@@ -471,10 +612,14 @@ class NatsTransport:
             for worker in self._workers:
                 worker.thread.join(max(0.0, deadline - time.monotonic()))
             if self._thread.is_alive() or any(worker.thread.is_alive() for worker in self._workers):
-                self._close_error = NatsTransportTimeout("NATS shutdown exceeded its allowance; a callback may still be running")
+                self._close_error = (NatsTransportTimeout,
+                                     "NATS shutdown exceeded its allowance. A callback may still be running")
             if self._close_error is not None:
-                self._logger.error("%s", self._close_error)
-            self._finished.set()
+                self._logger.error("%s", self._close_error[1])
+            with self._state_lock:
+                self._workers.clear()
+                self._error_worker = None
+                self._finished.set()
 
     def _run_loop(self):
         asyncio.set_event_loop(self._loop)
@@ -489,3 +634,9 @@ class NatsTransport:
                     await asyncio.wait(tasks, timeout=min(0.1, self.close_timeout / 4))
             self._loop.run_until_complete(cancel_pending())
             self._loop.close()
+            # A failed client close can leave subscriptions and payloads
+            # attached. Preserve only the last public payload limit.
+            if self._nc is not None:
+                self._last_max_payload = self._nc.max_payload
+                self._nc = None
+            self._options.clear()

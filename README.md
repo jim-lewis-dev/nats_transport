@@ -82,10 +82,11 @@ finally:
 | Call | Meaning |
 | --- | --- |
 | `NatsTransport(server, **options)` | Connect before returning; the default URL is `nats://127.0.0.1:4222` |
-| `subscribe(topic, callback)` | Wait until a synchronous `callback(bytes)` subscription is registered at the server |
+| `subscribe(topic, callback)` | Send a subscription for a synchronous `callback(bytes)` and wait for a broker round trip |
 | `unsubscribe(topic)` | Remove subscriptions registered with this exact topic |
 | `max_payload` | Broker-advertised maximum message size in bytes |
 | `publish(topic, data, *, timeout=None)` | Queue a `bytes` message with an optional shorter local allowance |
+| `publish_live(topic, data, *, timeout=None)` | Queue bytes only if the network loop sees an established session |
 | `flush(timeout=None)` | Confirm a server round trip covering earlier protocol traffic |
 | `close()` | Drain and stop within the configured shutdown allowance; repeated calls are harmless |
 | `is_connected` | True while a NATS session is currently established |
@@ -94,6 +95,11 @@ finally:
 
 The connection properties are read-only snapshots. A running process is not
 proof of a live broker connection, and a connection can change after a snapshot.
+During recovery the wrapper waits for the client's reconnect callback before
+reporting a restored session. An undetected network outage can still look
+connected until the client misses enough PONGs. A successful subscription
+round trip does not guarantee subject permissions. Check asynchronous errors
+and verify critical routes with a harmless application request and reply.
 
 `timeout` on `publish` is keyword-only. NATS wildcard subjects work for
 subscriptions. The byte wrapper does not offer queue groups, multiple
@@ -107,6 +113,13 @@ transport failures now raise `NatsTransportError`; updated Agent Messenger
 translates those into its own `AgentMessengerError`.
 
 `publish()` returning means the client accepted the message locally.
+`publish_live()` checks for a known disconnection at the call site and again
+on the network loop just before publication. Use it when queued offline
+commands would be unsafe.
+Both calls skip work that is already past its deadline when the loop first
+gets to it. Once a message has reached the client, a timeout or connection
+loss cannot guarantee that it will never arrive. Reconcile uncertain commands
+before retrying them.
 `flush()` confirms server communication, not receipt or processing by another
 computer. To obtain an application answer, use Agent Messenger's existing
 `request(peer, text, timeout=10)` / `respond(request_id, text)` calls. Its
@@ -143,11 +156,16 @@ Each received block and the completed file are checked with SHA-256. A completed
 file is published atomically. A different existing destination requires
 `overwrite=True` and remains untouched until its replacement verifies. An
 identical existing file is verified and reused. The default `timeout=30` bounds
-**time without received data**, not total copy time. Missing replies are retried;
-a reconnect can continue an active copy. Progress includes requesting, receiving,
+**time without received data**. Missing replies are retried at intervals of
+one third of that timeout, bounded to 0.1 through 5 seconds. Reads and replies
+use `publish_live()` to avoid queuing stale ranges during known outages.
+An active receiver can resume after reconnection within its idle timeout.
+Progress includes requesting, receiving,
 waiting, verifying and complete phases, bytes received, total bytes and rate.
 
-Pass `stopped=threading.Event()` to cancel. Partial `.nats-*.part` files remain
+Pass `stopped=threading.Event()` to cancel. The receiver checks for cancellation
+during verification and immediately before committing the destination.
+Partial `.nats-*.part` files remain
 beside the destination after cancellation or failure. Repeating the call resumes
 those bytes; after a sender restart request a fresh descriptor for the same
 content. A changed source or bad checksum is an explicit error, not a successful
@@ -156,14 +174,16 @@ copy. A full-file checksum failure resets the partial for the next attempt.
 The sender must stay online and keep the offered file unchanged. Transfers are
 bounded-memory range requests, not durable broker storage. Applications own job
 recovery and final-save acknowledgment. File transfers and control messages can
-share one transport; file managers release their subscriptions when closed.
+share one transport. Give each file manager its own subject. File managers
+release their subscriptions when closed. An error removing a temporary reply
+subscription is logged by `nats_file_transfer` and preserves the copy outcome.
 The file module has been exercised on Linux; Windows file publication has not
 been validated.
 
 ## Deadlines
 
 All three constructor timeouts default to five seconds and accept positive,
-finite numbers of seconds:
+finite numbers of seconds up to Python's `threading.TIMEOUT_MAX`.
 
 - `connect_timeout` bounds initial DNS/TCP/NATS connection waiting.
 - `operation_timeout` bounds each subscribe, publish, or flush wait.
@@ -173,7 +193,9 @@ For example, `operation_timeout=5` with `publish(..., timeout=0.4)` allows at
 most 0.4 seconds of local waiting. A larger per-call timeout cannot extend the
 configured default. Expiry raises `NatsTransportTimeout`, a subclass of
 `NatsTransportError`, and cancels the queued coroutine. Cancellation cannot undo
-traffic already sent; this wrapper does not automatically retry timed-out calls.
+traffic already sent. A timed-out unsubscribe leaves the removal running so a
+stopped callback does not remain subscribed on reconnect. The wrapper does not
+automatically retry timed-out publications.
 Initial connection failure can add a brief cleanup interval.
 
 Connection errors identify the broker and the observed stage. An explicit
@@ -215,9 +237,12 @@ failing hook is logged; it is not recursively called. API failures raise
 `NatsTransportError`. Credentials in the configured server URL are removed from
 wrapper error messages; application exception text is otherwise preserved.
 Repeated identical connection errors are logged at most once per 30 seconds,
-with a suppressed count. A changed error is logged immediately, and recovery
-is logged at INFO level. The optional error hook still receives every error;
-supplied `reconnected_cb` callbacks still run after recovery.
+with a suppressed count. A changed error is logged immediately. Recovery is
+logged at INFO level with elapsed time since the observed disconnect when
+available. The optional error hook has a bounded queue of 128 entries.
+The async `disconnected_cb` and `reconnected_cb` hooks run on the network
+loop. Keep them short. Ordinary exceptions from them are reported without
+interrupting recovery.
 
 Inbound backlog limits default to 1,024 messages and 8 MiB per subscription;
 set `pending_msgs_limit` / `pending_bytes_limit` to change them. A slow consumer
@@ -230,6 +255,9 @@ transport callback starts shutdown and returns so that callback can finish; a
 later external `close()` waits for completion. If a callback keeps running past
 the shutdown budget, close reports a timeout and stops the network loop. Python
 cannot forcibly kill that callback; its daemon thread may finish later.
+If the transport closes while disconnected with outgoing protocol bytes
+pending, it logs the uncertainty or raises a close error. Check the recipient
+before retrying a command whose delivery is unknown.
 
 ## Reconnection, authentication, and TLS
 
@@ -264,13 +292,12 @@ TLS, and subject permissions separately. See the official
 
 Use a package dependency in each application's Python environment. Direct
 transport consumers depend on `nats-transport-wrapper`. Applications using
-[Agent Messenger](https://github.com/jim-lewis-dev/agent_messenger) install it;
-Messenger installs its pinned NATS transport dependency automatically.
+[Agent Messenger](https://github.com/jim-lewis-dev/agent_messenger) install
+Messenger, which brings in the transport automatically.
 
-Pin a reviewed Git commit or release in the consuming project's dependencies.
-Adopt updates deliberately and run that project's compatibility tests. A Git
-push updates the repository; it does not update installed applications or other
-computers. The broker is a separate service and is not installed by this package.
+When upgrading, run the consuming project's compatibility tests. Install the
+tested versions on each deployment host. The broker runs independently and
+is installed separately.
 
 Keep one installed implementation of each library. A project-local
 `nats_transport.py` shadows the installed module, so copying this source file
@@ -291,8 +318,15 @@ timeouts, shutdown, reconnect, authentication, and verified TLS. Tests requiring
 a server skip when none is installed; CI requires the server. The certificate
 test also needs `openssl`. File tests cover binary and empty files, 8 MiB payloads,
 concurrent transfers, cancellation, endpoint restart/resume, broker restart, source
-mutation, expired offers and preservation of existing destinations. The package supports `nats-py>=2.15,<3`; the supplied
-CI workflow tests 2.15 and 2.17 on Python 3.8, 3.10, 3.12, and 3.14.
+mutation, expired offers and preservation of existing destinations.
+
+The package requires `nats-py>=2.17`. A PONG arriving after a local
+timeout can stop the reader in 2.15.0 and 2.16.0 while the client still
+reports a connected session. The regression test pauses a temporary broker,
+then verifies fresh delivery and another round trip after it resumes.
+The CI workflow tests the latest compatible release with
+Python 3.8, 3.10, 3.12, and 3.14. Update any older application client pins
+when adopting this transport.
 
 The distribution name is `nats-transport-wrapper`; the Python import is
 `nats_transport`. Source and issue tracking are in

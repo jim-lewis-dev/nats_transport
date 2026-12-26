@@ -2,14 +2,16 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import json
 import os
 from pathlib import Path
 import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
-from nats_transport import NatsTransport, NatsTransportTimeout
+from nats_transport import NatsTransport, NatsTransportError, NatsTransportTimeout
 from nats_file_transfer import NatsFileTransfer, NatsFileTransferCancelled, NatsFileTransferError, MAX_BLOCK, HEADER_SPACE
 from test_nats_transport import NatsServer
 
@@ -129,6 +131,114 @@ class FileTransferTests(unittest.TestCase):
         self.assertIn("0/", str(error.exception))
         self.assertIn(offer["subject"], str(error.exception))
         self.assertIn("Partial file retained", str(error.exception))
+
+    def test_missing_reply_is_retried_inside_a_short_idle_timeout(self):
+        source = self.source_file(size=17)
+        offer = self.source.offer_file(source)
+        requests = []
+        publish = self.receiver.transport._nc.publish
+
+        async def lose_first_request(topic, data):
+            requests.append(json.loads(data))
+            if len(requests) > 1:
+                await publish(topic, data)
+
+        with patch.object(self.receiver.transport._nc, "publish", lose_first_request):
+            target = self.receiver.receive_file(offer, self.root / "retry.copy", timeout=1)
+        self.assertGreaterEqual(len(requests), 2)
+        self.assertEqual(requests[0], requests[1])
+        self.assertEqual(target.read_bytes(), source.read_bytes())
+
+    def test_source_read_failure_does_not_publish_local_paths(self):
+        source = self.source_file(size=17)
+        offer = self.source.offer_file(source)
+        source.unlink()
+        with self.assertRaisesRegex(NatsFileTransferError, "FileNotFoundError") as error:
+            self.receiver.receive_file(offer, self.root / "gone.copy", timeout=1)
+        self.assertNotIn(str(source), str(error.exception))
+
+    def test_transport_shutdown_ends_a_receive_with_a_partial_file(self):
+        source = self.source_file(size=1024)
+        offer = self.source.offer_file(source)
+        target = self.root / "closed.copy"
+
+        def interrupt(step):
+            if step.phase == "receiving":
+                self.receiver.transport.close()
+
+        with self.assertRaisesRegex(NatsFileTransferError, "transport closed"):
+            self.receiver.receive_file(offer, target, progress=interrupt, block_size=512, timeout=1)
+        self.assertEqual(next(self.root.glob(".nats-*.part")).stat().st_size, 512)
+        self.assertFalse(target.exists())
+
+    def test_cancel_during_verification_preserves_destination_and_resumes(self):
+        source = self.source_file(size=17)
+        offer = self.source.offer_file(source)
+        target = self.root / "old.copy"
+        target.write_bytes(b"keep this")
+        stop = threading.Event()
+
+        def cancel(step):
+            if step.phase == "verifying":
+                stop.set()
+
+        with self.assertRaises(NatsFileTransferCancelled):
+            self.receiver.receive_file(offer, target, stopped=stop, progress=cancel, overwrite=True)
+        self.assertEqual(target.read_bytes(), b"keep this")
+        self.assertEqual(next(self.root.glob(".nats-*.part")).read_bytes(), source.read_bytes())
+        self.source.close()
+        self.receiver.receive_file(offer, target, timeout=0.5, overwrite=True)
+        self.assertEqual(target.read_bytes(), source.read_bytes())
+
+    def test_close_attempts_all_subscriptions_even_if_one_fails(self):
+        def close(step):
+            if step.phase == "requesting":
+                with self.assertRaisesRegex(NatsTransportError, "first cleanup failed"):
+                    self.receiver.close()
+                self.assertFalse(self.receiver.transport._nc._subs)
+
+        calls = []
+        unsubscribe = self.receiver.transport.unsubscribe
+
+        def fail_first(topic):
+            calls.append(topic)
+            unsubscribe(topic)
+            if len(calls) == 1:
+                raise NatsTransportError("first cleanup failed")
+
+        offer = self.source.offer_file(self.source_file(size=17))
+        with patch.object(self.receiver.transport, "unsubscribe", fail_first):
+            with self.assertRaises(NatsFileTransferCancelled):
+                self.receiver.receive_file(offer, self.root / "close.copy", progress=close)
+        self.assertEqual(calls[0], self.receiver.subject)
+        self.assertTrue(calls[1].startswith(self.receiver.subject + ".reply."))
+        self.assertFalse(self.receiver.transport._nc._subs)
+
+    def test_partial_cannot_modify_another_file_through_a_hard_link(self):
+        source = self.source_file(size=17)
+        offer = self.source.offer_file(source)
+        target = self.root / "existing.copy"
+        target.write_bytes(b"retain these original contents")
+        name_id = hashlib.sha256(target.name.encode()).hexdigest()[:16]
+        partial = target.with_name(f".nats-{name_id}-{offer['sha256'][:16]}.part")
+        os.link(target, partial)
+        with self.assertRaisesRegex(NatsFileTransferError, "link"):
+            self.receiver.receive_file(offer, target, overwrite=True)
+        self.assertEqual(target.read_bytes(), b"retain these original contents")
+
+    def test_cleanup_failure_does_not_replace_the_transfer_error(self):
+        offer = self.source.offer_file(self.source_file(size=17))
+        self.source.revoke_file(offer)
+        unsubscribe = self.receiver.transport.unsubscribe
+
+        def failing_cleanup(topic):
+            unsubscribe(topic)
+            raise NatsTransportError("cleanup failed")
+
+        with patch.object(self.receiver.transport, "unsubscribe", failing_cleanup):
+            with self.assertLogs("nats_file_transfer", level="ERROR"):
+                with self.assertRaisesRegex(NatsFileTransferError, "no longer available"):
+                    self.receiver.receive_file(offer, self.root / "expired.copy")
 
     def test_checksum_failure_preserves_existing_destination(self):
         source = self.source_file()
